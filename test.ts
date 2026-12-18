@@ -9,12 +9,12 @@ const supabase = createClient(
 
 async function probar() {
     console.log("1. Probando conexión a Supabase...");
-    const { data, error } = await supabase.from("businesses").select("*").limit(1);
+    const { data, error } = await supabase.from("clinics").select("id, name, phone_number_id").limit(1);
     if (error) {
         console.error("Error en Supabase:", error.message);
         return;
     }
-    console.log("Supabase OK! Negocios encontrados:", data.length);
+    console.log("Supabase OK! Clínicas encontradas:", data.length);
 
     console.log("\n2. Probando Gemini...");
     const mensajePaciente = "Uy disculpa, se me complicó en el trabajo, podemos pasarlo al viernes?";

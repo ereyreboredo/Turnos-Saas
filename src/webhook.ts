@@ -2,6 +2,7 @@ import "dotenv/config";
 import http from "node:http";
 import { classifyPatientReply } from "./classifier.js";
 import {
+    isMessageDuplicate,
     processInboundMessage,
     logOutboundMessage,
     type IntentType,
@@ -28,6 +29,10 @@ async function handleIncomingMessage(params: {
     text: string;
     rawPayload: unknown;
 }) {
+    if (await isMessageDuplicate(params.whatsappMessageId)) {
+        return;
+    }
+
     const classification = await classifyPatientReply(params.text);
     const intent = classification.intent as IntentType;
     const summary = classification.normalized_note;
@@ -44,8 +49,14 @@ async function handleIncomingMessage(params: {
         rawPayload: params.rawPayload,
     });
 
-    if (result.duplicate) {
+    if (result.duplicate || !result.patientId) {
         return;
+    }
+
+    if (result.transition?.changed) {
+        console.log(
+            `Turno ${result.transition.appointment_id}: ${result.transition.previous_status} -> ${result.transition.new_status}`
+        );
     }
 
     const replyText = buildReplyText(intent);

@@ -4,7 +4,11 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "tsx watch src/webhook.ts",
+    "start": "tsx src/webhook.ts",
+    "reminder": "tsx src/reminder-cron.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx test.ts"
   },
   "keywords": [],
   "author": "",

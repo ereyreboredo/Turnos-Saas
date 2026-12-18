@@ -1,23 +1,22 @@
 import "dotenv/config";
-import { createClient } from "@supabase/supabase-js";
-import { sendWhatsAppTemplate } from "./whatsapp.js";
-
-const supabase = createClient(
-    process.env.SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
+import { pathToFileURL } from "node:url";
+import { supabase, logOutboundMessage } from "./services/persistence.js";
+import { sendWhatsAppTemplate } from "./services/whatsapp.js";
 
 interface AppointmentRow {
     id: string;
-    starts_at: string;
-    businesses: {
+    scheduled_at: string;
+    clinics: {
+        id: string;
         name: string;
         phone_number_id: string | null;
+        timezone: string | null;
         subscription_status: string;
     } | null;
-    customers: {
-        full_name: string;
-        phone: string;
+    patients: {
+        id: string;
+        full_name: string | null;
+        phone_e164: string;
     } | null;
 }
 
@@ -30,14 +29,14 @@ export async function runDueReminders() {
     const { data, error } = await supabase
         .from("appointments")
         .select(`
-      id,
-      starts_at,
-      businesses ( name, phone_number_id, subscription_status ),
-      customers ( full_name, phone )
-    `)
-        .eq("status", "pending")
-        .gte("starts_at", windowStart)
-        .lte("starts_at", windowEnd);
+            id,
+            scheduled_at,
+            clinics ( id, name, phone_number_id, timezone, subscription_status ),
+            patients ( id, full_name, phone_e164 )
+        `)
+        .eq("status", "pending_confirmation")
+        .gte("scheduled_at", windowStart)
+        .lte("scheduled_at", windowEnd);
 
     if (error) {
         console.error("Error consultando turnos pendientes:", error.message);
@@ -47,39 +46,54 @@ export async function runDueReminders() {
     const rows = (data ?? []) as unknown as AppointmentRow[];
 
     for (const appt of rows) {
-        const biz = appt.businesses;
-        const cust = appt.customers;
+        const clinic = appt.clinics;
+        const patient = appt.patients;
 
-        if (!biz?.phone_number_id || !cust?.phone) continue;
-        if (!["trial", "active"].includes(biz.subscription_status)) continue;
+        if (!clinic?.phone_number_id || !patient?.phone_e164) continue;
+        if (!["trial", "active"].includes(clinic.subscription_status)) continue;
 
-        const horaFormatted = new Date(appt.starts_at).toLocaleTimeString("es-AR", {
+        const { data: alreadyReminded, error: logCheckErr } = await supabase
+            .from("messages_log")
+            .select("id")
+            .eq("appointment_id", appt.id)
+            .eq("direction", "outbound")
+            .limit(1)
+            .maybeSingle();
+
+        if (logCheckErr) {
+            console.error(`Error verificando recordatorios previos para turno ${appt.id}:`, logCheckErr.message);
+            continue;
+        }
+        if (alreadyReminded) continue;
+
+        const horaFormatted = new Date(appt.scheduled_at).toLocaleTimeString("es-AR", {
             hour: "2-digit",
             minute: "2-digit",
-            timeZone: "America/Argentina/Buenos_Aires",
+            timeZone: clinic.timezone || "America/Argentina/Buenos_Aires",
         });
+
+        const patientName = patient.full_name?.trim() || "Paciente";
 
         try {
             // Requiere una plantilla aprobada en Meta, ej: "recordatorio_turno" con 3 variables
-            await sendWhatsAppTemplate({
-                phoneNumberId: biz.phone_number_id,
-                toPhone: cust.phone,
+            const sent = await sendWhatsAppTemplate({
+                phoneNumberId: clinic.phone_number_id,
+                toPhone: patient.phone_e164,
                 templateName: "recordatorio_turno",
-                bodyParameters: [cust.full_name, biz.name, horaFormatted],
+                bodyParameters: [patientName, clinic.name, horaFormatted],
             });
 
-            await supabase
-                .from("appointments")
-                .update({ status: "reminder_sent", updated_at: new Date().toISOString() })
-                .eq("id", appt.id);
-
-            await supabase.from("messages_log").insert({
-                appointment_id: appt.id,
-                direction: "outbound",
-                raw_text: `Recordatorio enviado para las ${horaFormatted}`,
+            await logOutboundMessage({
+                clinicId: clinic.id,
+                patientId: patient.id,
+                appointmentId: appt.id,
+                phoneE164: patient.phone_e164,
+                body: `Recordatorio enviado para las ${horaFormatted}`,
+                whatsappMessageId: sent.messageId ?? null,
+                rawPayload: sent.raw,
             });
 
-            console.log(`Recordatorio enviado a ${cust.full_name} (${cust.phone})`);
+            console.log(`Recordatorio enviado a ${patientName} (${patient.phone_e164})`);
         } catch (err) {
             console.error(`Falló el envío para turno ${appt.id}:`, err);
         }
@@ -87,6 +101,6 @@ export async function runDueReminders() {
 }
 
 // Permite ejecutarlo directo con: npx tsx src/reminder-cron.ts
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
     runDueReminders().then(() => process.exit(0));
 }

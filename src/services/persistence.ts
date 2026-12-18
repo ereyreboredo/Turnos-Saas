@@ -14,6 +14,17 @@ export interface AppointmentTransition {
     changed: boolean;
 }
 
+export async function isMessageDuplicate(whatsappMessageId: string): Promise<boolean> {
+    const { data, error } = await supabase
+        .from("messages_log")
+        .select("id")
+        .eq("whatsapp_message_id", whatsappMessageId)
+        .maybeSingle();
+
+    if (error) throw error;
+    return Boolean(data);
+}
+
 export async function processInboundMessage(params: {
     phoneNumberId: string;
     whatsappMessageId: string;
@@ -33,6 +44,24 @@ export async function processInboundMessage(params: {
         throw new Error(`Clínica no encontrada para phone_number_id=${params.phoneNumberId}`);
     }
 
+    const { data: existingMsg, error: existingErr } = await supabase
+        .from("messages_log")
+        .select("id, patient_id, appointment_id")
+        .eq("whatsapp_message_id", params.whatsappMessageId)
+        .maybeSingle();
+
+    if (existingErr) throw existingErr;
+
+    if (existingMsg) {
+        return {
+            duplicate: true,
+            clinicId: clinic.id,
+            patientId: existingMsg.patient_id as string | null,
+            appointmentId: existingMsg.appointment_id as string | null,
+            transition: null as AppointmentTransition | null,
+        };
+    }
+
     const { data: patient, error: patientErr } = await supabase
         .from("patients")
         .upsert(
@@ -44,7 +73,7 @@ export async function processInboundMessage(params: {
 
     if (patientErr || !patient) throw patientErr;
 
-    const { data: appointment } = await supabase
+    const { data: appointment, error: apptErr } = await supabase
         .from("appointments")
         .select("id, status, scheduled_at")
         .eq("clinic_id", clinic.id)
@@ -54,21 +83,7 @@ export async function processInboundMessage(params: {
         .limit(1)
         .maybeSingle();
 
-    const { data: existingMsg } = await supabase
-        .from("messages_log")
-        .select("id, appointment_id")
-        .eq("whatsapp_message_id", params.whatsappMessageId)
-        .maybeSingle();
-
-    if (existingMsg) {
-        return {
-            duplicate: true,
-            clinicId: clinic.id,
-            patientId: patient.id,
-            appointmentId: existingMsg.appointment_id,
-            transition: null as AppointmentTransition | null,
-        };
-    }
+    if (apptErr) throw apptErr;
 
     const { data: insertedMsg, error: msgErr } = await supabase
         .from("messages_log")
@@ -87,7 +102,18 @@ export async function processInboundMessage(params: {
         .select("id")
         .single();
 
-    if (msgErr) throw msgErr;
+    if (msgErr) {
+        if (msgErr.code === "23505") {
+            return {
+                duplicate: true,
+                clinicId: clinic.id,
+                patientId: patient.id,
+                appointmentId: appointment?.id ?? null,
+                transition: null as AppointmentTransition | null,
+            };
+        }
+        throw msgErr;
+    }
 
     let transition: AppointmentTransition | null = null;
     if (appointment && params.intent !== "OTHER") {
