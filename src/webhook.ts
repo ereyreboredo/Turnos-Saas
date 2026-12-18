@@ -4,23 +4,14 @@ import { classifyPatientReply } from "./classifier.js";
 import {
     isMessageDuplicate,
     processInboundMessage,
-    logOutboundMessage,
     type IntentType,
 } from "./services/persistence.js";
-import { sendWhatsAppText } from "./services/whatsapp.js";
+import {
+    deliverInboundReply,
+    retryPendingOutboundReplies,
+} from "./services/outbound.js";
 
-function buildReplyText(intent: IntentType): string {
-    switch (intent) {
-        case "CONFIRM":
-            return "¡Listo! Tu asistencia al turno quedó confirmada. Cualquier cosa nos avisás.";
-        case "CANCEL":
-            return "Entendido, cancelamos tu turno. Si querés que te busquemos otro horario, respondé este mensaje.";
-        case "RESCHEDULE":
-            return "Anotamos tu pedido de reprogramación. En breve te escribimos con opciones de horario.";
-        default:
-            return "Recibimos tu mensaje. Un encargado va a revisarlo y te responde a la brevedad.";
-    }
-}
+const RETRY_POLL_INTERVAL_MS = 60_000;
 
 async function handleIncomingMessage(params: {
     phoneNumberId: string;
@@ -49,7 +40,7 @@ async function handleIncomingMessage(params: {
         rawPayload: params.rawPayload,
     });
 
-    if (result.duplicate || !result.patientId) {
+    if (result.duplicate || !result.patientId || !result.messageLogId) {
         return;
     }
 
@@ -59,22 +50,23 @@ async function handleIncomingMessage(params: {
         );
     }
 
-    const replyText = buildReplyText(intent);
-    const sent = await sendWhatsAppText({
-        phoneNumberId: params.phoneNumberId,
-        toPhone: params.fromPhone,
-        text: replyText,
-    });
-
-    await logOutboundMessage({
+    const delivery = await deliverInboundReply({
+        messageLogId: result.messageLogId,
         clinicId: result.clinicId,
+        phoneNumberId: params.phoneNumberId,
         patientId: result.patientId,
         appointmentId: result.appointmentId,
-        phoneE164: params.fromPhone,
-        body: replyText,
-        whatsappMessageId: sent.messageId ?? null,
-        rawPayload: sent.raw,
+        toPhone: params.fromPhone,
+        intent,
+        summary,
+        rawPayload: result.rawPayload,
     });
+
+    if (!delivery.sent) {
+        console.error(
+            `Error enviando respuesta (quedó en cola de reintento para inbound=${result.messageLogId}): ${delivery.error}`
+        );
+    }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -136,6 +128,20 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404);
     res.end("Not found");
 });
+
+const retryTimer = setInterval(async () => {
+    try {
+        const summary = await retryPendingOutboundReplies();
+        if (summary.checked > 0) {
+            console.log(
+                `[retry-outbound] Revisados: ${summary.checked}, enviados: ${summary.sent}, fallidos: ${summary.failed}`
+            );
+        }
+    } catch (err) {
+        console.error("[retry-outbound] Error en ciclo de reintento:", err);
+    }
+}, RETRY_POLL_INTERVAL_MS);
+retryTimer.unref();
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
