@@ -1,7 +1,11 @@
 import "dotenv/config";
 import { pathToFileURL } from "node:url";
 import { supabase, logOutboundMessage } from "./services/persistence.js";
-import { sendWhatsAppTemplate } from "./services/whatsapp.js";
+import {
+    WhatsAppApiError,
+    formatWhatsAppErrorLog,
+    sendWhatsAppTemplate,
+} from "./services/whatsapp.js";
 
 interface AppointmentRow {
     id: string;
@@ -20,11 +24,26 @@ interface AppointmentRow {
     } | null;
 }
 
+const DEFAULT_REMINDER_TEMPLATE = "recordatorio_turno";
+const DEFAULT_REMINDER_LANG = "es_AR";
+const DEFAULT_TIMEZONE = "America/Argentina/Buenos_Aires";
+
+export function getReminderTemplateConfig() {
+    return {
+        templateName: process.env.WHATSAPP_REMINDER_TEMPLATE?.trim() || DEFAULT_REMINDER_TEMPLATE,
+        languageCode: process.env.WHATSAPP_REMINDER_LANG?.trim() || DEFAULT_REMINDER_LANG,
+    };
+}
+
 export async function runDueReminders() {
     const now = new Date();
-    // Ventana de ejemplo: turnos que empiezan entre 23 y 24 horas desde ahora
-    const windowStart = new Date(now.getTime() + 23 * 60 * 60 * 1000).toISOString();
-    const windowEnd = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+    const startHours = Number(process.env.REMINDER_WINDOW_START_HOURS || 23);
+    const endHours = Number(process.env.REMINDER_WINDOW_END_HOURS || 24);
+    const { templateName, languageCode } = getReminderTemplateConfig();
+
+    // Ventana configurable (por defecto: turnos entre 23 y 24 horas desde ahora)
+    const windowStart = new Date(now.getTime() + startHours * 60 * 60 * 1000).toISOString();
+    const windowEnd = new Date(now.getTime() + endHours * 60 * 60 * 1000).toISOString();
 
     const { data, error } = await supabase
         .from("appointments")
@@ -66,21 +85,26 @@ export async function runDueReminders() {
         }
         if (alreadyReminded) continue;
 
-        const horaFormatted = new Date(appt.scheduled_at).toLocaleTimeString("es-AR", {
+        const fechaHoraFormatted = new Date(appt.scheduled_at).toLocaleString("es-AR", {
+            weekday: "short",
+            day: "2-digit",
+            month: "2-digit",
             hour: "2-digit",
             minute: "2-digit",
-            timeZone: clinic.timezone || "America/Argentina/Buenos_Aires",
+            timeZone: clinic.timezone || DEFAULT_TIMEZONE,
         });
 
         const patientName = patient.full_name?.trim() || "Paciente";
 
         try {
-            // Requiere una plantilla aprobada en Meta, ej: "recordatorio_turno" con 3 variables
+            // Mensaje proactivo fuera de la ventana de 24 h: requiere plantilla aprobada en Meta
+            // con 3 variables en el cuerpo: [nombre, clínica, fecha/hora]
             const sent = await sendWhatsAppTemplate({
                 phoneNumberId: clinic.phone_number_id,
                 toPhone: patient.phone_e164,
-                templateName: "recordatorio_turno",
-                bodyParameters: [patientName, clinic.name, horaFormatted],
+                templateName,
+                languageCode,
+                bodyParameters: [patientName, clinic.name, fechaHoraFormatted],
             });
 
             await logOutboundMessage({
@@ -88,14 +112,26 @@ export async function runDueReminders() {
                 patientId: patient.id,
                 appointmentId: appt.id,
                 phoneE164: patient.phone_e164,
-                body: `Recordatorio enviado para las ${horaFormatted}`,
+                body: `Recordatorio enviado (plantilla=${templateName}) para ${fechaHoraFormatted}`,
                 whatsappMessageId: sent.messageId ?? null,
-                rawPayload: sent.raw,
+                rawPayload: {
+                    meta_response: sent.raw,
+                    _template: { name: templateName, language: languageCode },
+                },
             });
 
-            console.log(`Recordatorio enviado a ${patientName} (${patient.phone_e164})`);
+            console.log(`Recordatorio enviado a ${patientName} (${patient.phone_e164}) con plantilla ${templateName}`);
         } catch (err) {
-            console.error(`Falló el envío para turno ${appt.id}:`, err);
+            if (err instanceof WhatsAppApiError && !err.retryable) {
+                console.error(
+                    formatWhatsAppErrorLog(
+                        err,
+                        `turno=${appt.id} | phone=${patient.phone_e164}`
+                    )
+                );
+            } else {
+                console.error(`Falló el envío para turno ${appt.id}:`, err);
+            }
         }
     }
 }

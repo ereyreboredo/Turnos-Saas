@@ -9,7 +9,7 @@ export async function runRetryOutbound() {
         includeUntrackedLegacy: includeLegacy,
     });
     console.log(
-        `Reintento finalizado -> revisados: ${summary.checked}, enviados: ${summary.sent}, fallidos: ${summary.failed}`
+        `Reintento finalizado -> revisados: ${summary.checked}, enviados: ${summary.sent}, fallidos: ${summary.failed}, no reintentables: ${summary.nonRetryable}`
     );
 }
 

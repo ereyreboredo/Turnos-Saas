@@ -1,6 +1,12 @@
 const GRAPH_API_VERSION = "v21.0";
 const TRANSIENT_RETRY_DELAYS_MS = [500, 1500];
 
+export type WhatsAppErrorCategory =
+    | "auth_expired"
+    | "sandbox_recipient"
+    | "non_retryable"
+    | "transient";
+
 export interface WhatsAppSendResult {
     messageId?: string;
     raw: unknown;
@@ -9,6 +15,7 @@ export interface WhatsAppSendResult {
 export class WhatsAppApiError extends Error {
     readonly status: number | null;
     readonly code: number | null;
+    readonly category: WhatsAppErrorCategory;
     readonly retryable: boolean;
     readonly raw: unknown;
 
@@ -16,6 +23,7 @@ export class WhatsAppApiError extends Error {
         message: string;
         status: number | null;
         code?: number | null;
+        category?: WhatsAppErrorCategory;
         retryable: boolean;
         raw?: unknown;
     }) {
@@ -23,15 +31,54 @@ export class WhatsAppApiError extends Error {
         this.name = "WhatsAppApiError";
         this.status = params.status;
         this.code = params.code ?? null;
+        this.category =
+            params.category ?? classifyWhatsAppError(params.status, this.code).category;
         this.retryable = params.retryable;
         this.raw = params.raw ?? null;
+    }
+}
+
+export function classifyWhatsAppError(
+    status: number | null,
+    code: number | null
+): { category: WhatsAppErrorCategory; retryable: boolean } {
+    if (status === 401 || code === 190) {
+        return { category: "auth_expired", retryable: false };
+    }
+    if (code === 131030) {
+        return { category: "sandbox_recipient", retryable: false };
+    }
+    if (status === null || status === 429 || status >= 500) {
+        return { category: "transient", retryable: true };
+    }
+    return { category: "non_retryable", retryable: false };
+}
+
+export function formatWhatsAppErrorLog(err: WhatsAppApiError, context?: string): string {
+    const ctx = context ? ` | ${context}` : "";
+    const meta = `status=${err.status ?? "none"} | code=${err.code ?? "none"}`;
+
+    switch (err.category) {
+        case "auth_expired":
+            return `[ALERTA][WhatsApp][401] Token de Meta vencido o inválido (no se reintentará)${ctx} | ${meta}: ${err.message}`;
+        case "sandbox_recipient":
+            return `[ALERTA][WhatsApp][131030] Número no habilitado en sandbox de Meta (no se reintentará)${ctx} | ${meta}: ${err.message}`;
+        case "non_retryable":
+            return `[ALERTA][WhatsApp][NO_REINTENTABLE] Error permanente de Meta (no se reintentará)${ctx} | ${meta}: ${err.message}`;
+        default:
+            return `[WhatsApp][TEMPORAL] Error reintentable de Meta${ctx} | ${meta}: ${err.message}`;
     }
 }
 
 function getAccessToken(): string {
     const token = process.env.META_ACCESS_TOKEN || process.env.WHATSAPP_ACCESS_TOKEN;
     if (!token) {
-        throw new Error("Falta META_ACCESS_TOKEN (o WHATSAPP_ACCESS_TOKEN) en el entorno");
+        throw new WhatsAppApiError({
+            message: "Falta META_ACCESS_TOKEN (o WHATSAPP_ACCESS_TOKEN) en el entorno",
+            status: 401,
+            category: "auth_expired",
+            retryable: false,
+        });
     }
     return token;
 }
@@ -65,13 +112,14 @@ async function sendWhatsAppPayload(
     contextLabel: string
 ): Promise<WhatsAppSendResult> {
     const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`;
+    const accessToken = getAccessToken();
 
     for (let attempt = 0; attempt <= TRANSIENT_RETRY_DELAYS_MS.length; attempt++) {
         try {
             const res = await fetch(url, {
                 method: "POST",
                 headers: {
-                    Authorization: `Bearer ${getAccessToken()}`,
+                    Authorization: `Bearer ${accessToken}`,
                     "Content-Type": "application/json",
                 },
                 body: JSON.stringify(payload),
@@ -87,11 +135,12 @@ async function sendWhatsAppPayload(
 
             const errorText = await res.text();
             const parsed = parseMetaError(errorText);
-            const retryable = res.status === 429 || res.status >= 500;
+            const { category, retryable } = classifyWhatsAppError(res.status, parsed.code);
             const err = new WhatsAppApiError({
                 message: `Error enviando ${contextLabel} WhatsApp (${res.status}): ${errorText}`,
                 status: res.status,
                 code: parsed.code,
+                category,
                 retryable,
                 raw: parsed.raw,
             });
@@ -109,6 +158,7 @@ async function sendWhatsAppPayload(
                 throw new WhatsAppApiError({
                     message: `Error de red enviando ${contextLabel} WhatsApp: ${msg}`,
                     status: null,
+                    category: "transient",
                     retryable: true,
                     raw: msg,
                 });
@@ -121,6 +171,7 @@ async function sendWhatsAppPayload(
     throw new WhatsAppApiError({
         message: `Error inesperado enviando ${contextLabel} WhatsApp`,
         status: null,
+        category: "transient",
         retryable: true,
     });
 }

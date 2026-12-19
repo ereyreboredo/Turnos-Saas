@@ -7,7 +7,38 @@ export const supabase = createClient(
 
 export type IntentType = "CONFIRM" | "CANCEL" | "RESCHEDULE" | "OTHER";
 
-export type DeliveryStatus = "pending" | "sent" | "failed" | "exhausted";
+export type DeliveryStatus = "pending" | "sent" | "failed" | "exhausted" | "non_retryable";
+
+export type AppointmentResolution = "none" | "single" | "multiple";
+
+export type TransitionReason = "ok" | "already_in_status" | "invalid_transition" | "no_op";
+
+export interface AppointmentSummary {
+    id: string;
+    patient_id: string;
+    status: string;
+    scheduled_at: string;
+}
+
+export interface TransitionCheckResult {
+    allowed: boolean;
+    targetStatus: string | null;
+    reason: TransitionReason;
+}
+
+export interface InboundReplyContext {
+    clinicName?: string | null;
+    clinicTimezone?: string | null;
+    resolution: AppointmentResolution;
+    appointmentStatus?: string | null;
+    appointmentScheduledAt?: string | null;
+    candidateAppointments?: Array<{
+        id: string;
+        status: string;
+        scheduled_at: string;
+    }>;
+    transitionReason?: TransitionReason | null;
+}
 
 export interface InboundDeliveryState {
     status: DeliveryStatus;
@@ -15,9 +46,11 @@ export interface InboundDeliveryState {
     last_error?: string | null;
     error_status?: number | null;
     error_code?: number | null;
+    error_category?: string | null;
     retryable?: boolean;
     next_retry_at?: string | null;
     outbound_wamid?: string | null;
+    reply_context?: InboundReplyContext | null;
     updated_at: string;
 }
 
@@ -43,9 +76,53 @@ export interface RetryableInboundMessage {
 }
 
 export const MAX_OUTBOUND_ATTEMPTS = 5;
-const ACTIVE_APPOINTMENT_STATUSES = ["pending_confirmation", "confirmed", "reschedule_requested"];
-const WHATSAPP_SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const ACTIVE_APPOINTMENT_STATUSES = [
+    "pending_confirmation",
+    "confirmed",
+    "reschedule_requested",
+];
+export const WHATSAPP_SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const PENDING_GRACE_MS = 30 * 1000;
+
+const ALLOWED_TRANSITIONS: Record<string, Partial<Record<IntentType, string>>> = {
+    pending_confirmation: {
+        CONFIRM: "confirmed",
+        CANCEL: "cancelled",
+        RESCHEDULE: "reschedule_requested",
+    },
+    confirmed: {
+        CONFIRM: "confirmed",
+        CANCEL: "cancelled",
+        RESCHEDULE: "reschedule_requested",
+    },
+    reschedule_requested: {
+        CONFIRM: "confirmed",
+        CANCEL: "cancelled",
+        RESCHEDULE: "reschedule_requested",
+    },
+    // Estados terminales: no se reabren automáticamente sin regla explícita
+    cancelled: {},
+    completed: {},
+    no_show: {},
+};
+
+export function validateAppointmentTransition(
+    currentStatus: string,
+    intent: IntentType
+): TransitionCheckResult {
+    if (intent === "OTHER") {
+        return { allowed: false, targetStatus: null, reason: "no_op" };
+    }
+
+    const targetStatus = ALLOWED_TRANSITIONS[currentStatus]?.[intent] ?? null;
+    if (!targetStatus) {
+        return { allowed: false, targetStatus: null, reason: "invalid_transition" };
+    }
+    if (targetStatus === currentStatus) {
+        return { allowed: false, targetStatus, reason: "already_in_status" };
+    }
+    return { allowed: true, targetStatus, reason: "ok" };
+}
 
 export function buildPhoneCandidates(rawPhone: string): string[] {
     const trimmed = rawPhone.trim();
@@ -96,11 +173,12 @@ export function extractDeliveryMetadata(rawPayload: unknown): InboundDeliverySta
     return candidate as InboundDeliveryState;
 }
 
-export async function findActiveAppointmentForPatients(
+export async function findActiveAppointmentsForPatients(
     clinicId: string,
-    patientIds: string[]
-): Promise<{ id: string; patient_id: string; status: string; scheduled_at: string } | null> {
-    if (patientIds.length === 0) return null;
+    patientIds: string[],
+    limit = 5
+): Promise<AppointmentSummary[]> {
+    if (patientIds.length === 0) return [];
 
     const { data, error } = await supabase
         .from("appointments")
@@ -109,14 +187,26 @@ export async function findActiveAppointmentForPatients(
         .in("patient_id", patientIds)
         .in("status", ACTIVE_APPOINTMENT_STATUSES)
         .order("scheduled_at", { ascending: true })
-        .limit(1)
-        .maybeSingle();
+        .limit(limit);
 
     if (error) throw error;
-    return data ?? null;
+    return (data ?? []) as AppointmentSummary[];
 }
 
-async function resolvePatientAndActiveAppointment(clinicId: string, fromPhone: string) {
+export async function findActiveAppointmentForPatients(
+    clinicId: string,
+    patientIds: string[]
+): Promise<AppointmentSummary | null> {
+    const appointments = await findActiveAppointmentsForPatients(clinicId, patientIds, 1);
+    return appointments[0] ?? null;
+}
+
+async function resolvePatientAndActiveAppointments(clinicId: string, fromPhone: string): Promise<{
+    patientId: string;
+    resolution: AppointmentResolution;
+    appointment: AppointmentSummary | null;
+    appointments: AppointmentSummary[];
+}> {
     const phoneCandidates = buildPhoneCandidates(fromPhone);
 
     const { data: matchedPatients, error: lookupErr } = await supabase
@@ -129,19 +219,33 @@ async function resolvePatientAndActiveAppointment(clinicId: string, fromPhone: s
 
     if (matchedPatients && matchedPatients.length > 0) {
         const patientIds = matchedPatients.map((p) => p.id);
-        const appointment = await findActiveAppointmentForPatients(clinicId, patientIds);
+        const appointments = await findActiveAppointmentsForPatients(clinicId, patientIds, 5);
 
-        if (appointment) {
+        if (appointments.length === 1) {
             return {
-                patientId: appointment.patient_id,
-                appointment,
+                patientId: appointments[0].patient_id,
+                resolution: "single",
+                appointment: appointments[0],
+                appointments,
+            };
+        }
+
+        if (appointments.length > 1) {
+            const exactMatch = matchedPatients.find((p) => p.phone_e164 === fromPhone);
+            return {
+                patientId: exactMatch?.id ?? appointments[0].patient_id,
+                resolution: "multiple",
+                appointment: null,
+                appointments,
             };
         }
 
         const exactMatch = matchedPatients.find((p) => p.phone_e164 === fromPhone);
         return {
             patientId: exactMatch?.id ?? matchedPatients[0].id,
+            resolution: "none",
             appointment: null,
+            appointments: [],
         };
     }
 
@@ -156,10 +260,28 @@ async function resolvePatientAndActiveAppointment(clinicId: string, fromPhone: s
 
     if (patientErr || !patient) throw patientErr;
 
-    const appointment = await findActiveAppointmentForPatients(clinicId, [patient.id]);
+    const appointments = await findActiveAppointmentsForPatients(clinicId, [patient.id], 5);
+    if (appointments.length === 1) {
+        return {
+            patientId: patient.id,
+            resolution: "single",
+            appointment: appointments[0],
+            appointments,
+        };
+    }
+    if (appointments.length > 1) {
+        return {
+            patientId: patient.id,
+            resolution: "multiple",
+            appointment: null,
+            appointments,
+        };
+    }
     return {
         patientId: patient.id,
-        appointment,
+        resolution: "none",
+        appointment: null,
+        appointments: [],
     };
 }
 
@@ -210,23 +332,49 @@ export async function processInboundMessage(params: {
             messageLogId: existingMsg.id as string,
             rawPayload: existingMsg.raw_payload,
             transition: null as AppointmentTransition | null,
+            replyContext: extractDeliveryMetadata(existingMsg.raw_payload)?.reply_context ?? null,
         };
     }
 
-    const { patientId, appointment } = await resolvePatientAndActiveAppointment(
-        clinic.id,
-        params.fromPhone
-    );
+    const { patientId, resolution, appointment, appointments } =
+        await resolvePatientAndActiveAppointments(clinic.id, params.fromPhone);
 
-    if (!appointment) {
+    if (resolution === "none") {
         console.warn(
             `[persistence] Sin turno activo para clinic=${clinic.id}, patient=${patientId}, phone=${params.fromPhone}`
         );
+    } else if (resolution === "multiple") {
+        console.warn(
+            `[persistence] Múltiples turnos activos (${appointments.length}) para clinic=${clinic.id}, patient=${patientId}, phone=${params.fromPhone}; no se modifica ninguno automáticamente.`
+        );
     }
+
+    const transitionCheck =
+        resolution === "single" && appointment
+            ? validateAppointmentTransition(appointment.status, params.intent)
+            : null;
+
+    const replyContext: InboundReplyContext = {
+        clinicName: clinic.name ?? null,
+        clinicTimezone: clinic.timezone ?? null,
+        resolution,
+        appointmentStatus: appointment?.status ?? null,
+        appointmentScheduledAt: appointment?.scheduled_at ?? null,
+        candidateAppointments:
+            resolution === "multiple"
+                ? appointments.map((a) => ({
+                      id: a.id,
+                      status: a.status,
+                      scheduled_at: a.scheduled_at,
+                  }))
+                : undefined,
+        transitionReason: transitionCheck?.reason ?? null,
+    };
 
     const initialPayload = withDeliveryMetadata(params.rawPayload, {
         status: "pending",
         attempts: 0,
+        reply_context: replyContext,
         updated_at: new Date().toISOString(),
     });
 
@@ -257,25 +405,42 @@ export async function processInboundMessage(params: {
                 messageLogId: null as string | null,
                 rawPayload: initialPayload,
                 transition: null as AppointmentTransition | null,
+                replyContext,
             };
         }
         throw msgErr;
     }
 
     let transition: AppointmentTransition | null = null;
-    if (appointment && params.intent !== "OTHER") {
-        const { data: rpcData, error: rpcErr } = await supabase.rpc(
-            "apply_appointment_intent",
-            {
-                p_clinic_id: clinic.id,
-                p_appointment_id: appointment.id,
-                p_message_log_id: insertedMsg.id,
-                p_intent: params.intent,
-                p_summary: params.summary,
+    if (resolution === "single" && appointment && params.intent !== "OTHER") {
+        if (transitionCheck?.allowed) {
+            const { data: rpcData, error: rpcErr } = await supabase.rpc(
+                "apply_appointment_intent",
+                {
+                    p_clinic_id: clinic.id,
+                    p_appointment_id: appointment.id,
+                    p_message_log_id: insertedMsg.id,
+                    p_intent: params.intent,
+                    p_summary: params.summary,
+                }
+            );
+            if (rpcErr) throw rpcErr;
+            transition = (rpcData?.[0] as AppointmentTransition) ?? null;
+
+            if (transition) {
+                replyContext.appointmentStatus = transition.new_status;
+                if (!transition.changed && replyContext.transitionReason === "ok") {
+                    replyContext.transitionReason =
+                        transition.previous_status === transition.new_status
+                            ? "already_in_status"
+                            : "invalid_transition";
+                }
             }
-        );
-        if (rpcErr) throw rpcErr;
-        transition = (rpcData?.[0] as AppointmentTransition) ?? null;
+        } else {
+            console.warn(
+                `[persistence] Transición omitida para turno=${appointment.id} (estado=${appointment.status}, intent=${params.intent}, motivo=${transitionCheck?.reason ?? "unknown"}).`
+            );
+        }
     }
 
     return {
@@ -286,6 +451,7 @@ export async function processInboundMessage(params: {
         messageLogId: insertedMsg.id,
         rawPayload: initialPayload,
         transition,
+        replyContext,
     };
 }
 
@@ -381,7 +547,12 @@ export async function getRetryableInboundMessages(options?: {
 
         const delivery = extractDeliveryMetadata(row.raw_payload);
         if (delivery) {
-            if (delivery.status === "sent" || delivery.status === "exhausted") {
+            if (
+                delivery.status === "sent" ||
+                delivery.status === "exhausted" ||
+                delivery.status === "non_retryable" ||
+                delivery.retryable === false
+            ) {
                 continue;
             }
             if (delivery.attempts >= MAX_OUTBOUND_ATTEMPTS) {
